@@ -201,10 +201,9 @@ def remove_orphaned_tool_results(messages: List[Dict], orphaned_ids: List[str]) 
     if not orphaned_ids:
         return messages
 
-    from ...analytics.counters import counters
-    counters.incr("mod.orphaned_tool_cleanup")
     orphaned_set = set(orphaned_ids)
     cleaned_messages = []
+    total_removed = 0
 
     for msg in messages:
         if msg.get("role") != "user":
@@ -229,6 +228,7 @@ def remove_orphaned_tool_results(messages: List[Dict], orphaned_ids: List[str]) 
             cleaned_content.append(block)
 
         if removed_count > 0:
+            total_removed += removed_count
             if cleaned_content:
                 # Keep the message with remaining content
                 cleaned_msg = dict(msg)
@@ -237,6 +237,10 @@ def remove_orphaned_tool_results(messages: List[Dict], orphaned_ids: List[str]) 
             # If no content left, skip the message entirely
         else:
             cleaned_messages.append(msg)
+
+    if total_removed > 0:
+        from ...analytics.counters import counters
+        counters.incr("mod.orphaned_tool_cleanup")
 
     return cleaned_messages
 
@@ -299,4 +303,6 @@ def find_orphaned_tool_use_ids(messages: List[Dict]) -> List[str]:
                         orphaned_set.add(tool_use_id)
                         orphaned_ids.append(tool_use_id)
 
-    return orphaned_ids
+    # Skip any ID that also appears in a later assistant tool_use so global
+    # ID-based cleanup cannot delete a later valid paired tool_result.
+    return [tid for tid in orphaned_ids if tid not in seen_tool_use_ids]

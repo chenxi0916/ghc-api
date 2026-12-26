@@ -312,8 +312,7 @@ class MessagesViaChatHandler(PathHandler):
                 if cleanup is None:
                     ctx.extra["cleanup_log_entry"] = {
                         "request_id": ctx.request_id,
-                        "original_request": ctx.payload,
-                        "error_response": response.text,
+                        "model": ctx.translated_model or ctx.original_model,
                         "error_status_code": response.status_code,
                         "orphaned_ids": list(orphaned_ids),
                     }
@@ -366,15 +365,24 @@ class MessagesViaChatHandler(PathHandler):
         if self.max_recovery_attempts == 0 or ctx.extra.get("_logged_last_error") is False:
             log_error_request("/v1/messages", ctx.payload, response.text, response.status_code, ctx.client_ip)
 
-        cleanup = ctx.extra.get("cleanup_log_entry")
-        if cleanup is not None:
-            cleanup["modified_request"] = prepared.meta["anthropic_payload"]
-            cleanup["final_status_code"] = response.status_code
-            cleanup["final_response"] = response.text
-            log_tool_result_cleanup(cleanup)
-
         upstream_error = _parse_response_body(response)
         error_body = _translated_chat_error(upstream_error, response.status_code)
+
+        cleanup = ctx.extra.get("cleanup_log_entry")
+        if cleanup is not None:
+            final_error_type = (
+                error_body.get("error", {}).get("type", "api_error")
+                if isinstance(error_body, dict) and isinstance(error_body.get("error"), dict)
+                else "api_error"
+            )
+            cleanup["orphaned_id_count"] = len(cleanup["orphaned_ids"])
+            cleanup["final_status_code"] = response.status_code
+            cleanup["final_error_type"] = final_error_type
+            try:
+                log_tool_result_cleanup(cleanup)
+            except Exception as exc:
+                print(f"[Translated API] Failed to write tool cleanup log for request {ctx.request_id}: {exc}")
+
         resp_size = len(response.text.encode("utf-8"))
         response.close()
         return (jsonify(error_body), response.status_code), {

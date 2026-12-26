@@ -1006,3 +1006,156 @@ def test_gemini_invalid_tool_call_format_without_orphan_returns_400_without_retr
     assert logged_cleanups == []
     assert cache.get_record(req_id)["status_code"] == 400
 
+
+@pytest.mark.parametrize("stream_flag", [True, False])
+def test_gemini_invalid_tool_call_format_with_ambiguous_reused_id_passes_through_without_retry(
+    translated, monkeypatch, stream_flag
+):
+    app, cache = translated
+    logged_cleanups = []
+    monkeypatch.setattr(messages_via_chat, "log_tool_result_cleanup", lambda entry: logged_cleanups.append(entry))
+
+    gemini_err = json.dumps({
+        "error": {
+            "message": "Tool name is required for Gemini requests",
+            "code": "invalid_tool_call_format",
+        }
+    })
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(1)
+        return upstream_response(400, gemini_err)
+
+    monkeypatch.setattr(upstream_lib, "post", post)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_reused", "content": "early orphan"},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "toolu_reused", "name": "Read", "input": {"file_path": "a.py"}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_reused", "content": "later valid output"},
+            ],
+        },
+    ]
+    assert web_search_fallback.find_orphaned_tool_use_ids(messages) == []
+
+    payload = {
+        "model": "gemini-4-neon",
+        "max_tokens": 32,
+        "stream": stream_flag,
+        "messages": messages,
+    }
+    req_id = f"gemini-reused-id-{stream_flag}"
+    with app.test_request_context("/v1/messages", method="POST"):
+        res = anthropic.handle_translated_request(
+            payload, req_id, time.time(), "gemini-4-neon", "gemini-4-neon",
+            original_request_body=payload, request_headers={},
+        )
+        if stream_flag:
+            body = "".join(part.decode() if isinstance(part, bytes) else part for part in res.response)
+            assert '"message": "Tool name is required for Gemini requests"' in body
+        else:
+            resp, status = res
+            assert status == 400
+            assert resp.get_json()["error"]["message"] == "Tool name is required for Gemini requests"
+
+    assert len(calls) == 1
+    assert logged_cleanups == []
+    assert cache.get_record(req_id)["status_code"] == 400
+
+
+def test_remove_orphaned_tool_results_increments_counter_only_when_blocks_removed():
+    from ghc_api.analytics.counters import counters
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_present", "content": "stale"},
+                {"type": "text", "text": "keep"},
+            ],
+        }
+    ]
+    before = counters.snapshot().get("mod.orphaned_tool_cleanup", 0)
+
+    unchanged = web_search_fallback.remove_orphaned_tool_results(messages, ["toolu_missing"])
+    assert unchanged == messages
+    assert counters.snapshot().get("mod.orphaned_tool_cleanup", 0) == before
+
+    cleaned = web_search_fallback.remove_orphaned_tool_results(messages, ["toolu_present"])
+    assert cleaned == [{"role": "user", "content": [{"type": "text", "text": "keep"}]}]
+    assert counters.snapshot().get("mod.orphaned_tool_cleanup", 0) == before + 1
+
+
+def test_non_streaming_orphaned_cleanup_final_failure_logs_compact_metadata_and_isolates_oserror(
+    translated, monkeypatch
+):
+    app, cache = translated
+    logged_cleanups = []
+
+    def failing_cleanup_log(entry):
+        logged_cleanups.append(dict(entry))
+        raise OSError("disk full")
+
+    monkeypatch.setattr(messages_via_chat, "log_tool_result_cleanup", failing_cleanup_log)
+
+    orphan_err = json.dumps({
+        "error": {
+            "message": "unexpected `tool_use_id` found in `tool_result` blocks: toolu_orphan.",
+            "code": "invalid_request",
+        }
+    })
+    final_err = json.dumps({
+        "error": {"message": "UPSTREAM_SECRET_DETAIL", "code": "backend_failure"}
+    })
+    responses = iter([upstream_response(400, orphan_err), upstream_response(500, final_err)])
+    monkeypatch.setattr(upstream_lib, "post", lambda *a, **kw: next(responses))
+
+    payload = {
+        "model": "gemini-4-neon",
+        "max_tokens": 16,
+        "stream": False,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_orphan", "content": "SECRET_TOOL_OUTPUT"},
+                    {"type": "text", "text": "SECRET_PROMPT"},
+                ],
+            }
+        ],
+    }
+    with app.test_request_context("/v1/messages", method="POST"):
+        resp, status = anthropic.handle_translated_request(
+            payload, "nonstream-cleanup-fail-id", time.time(), "gemini-4-neon", "gemini-4-neon",
+            original_request_body=payload, request_headers={},
+        )
+        body = resp.get_json()
+
+    assert status == 500
+    assert body["error"]["message"] == "UPSTREAM_SECRET_DETAIL"
+    assert cache.get_record("nonstream-cleanup-fail-id")["status_code"] == 500
+    assert len(logged_cleanups) == 1
+    assert logged_cleanups[0] == {
+        "request_id": "nonstream-cleanup-fail-id",
+        "model": "gemini-4-neon",
+        "error_status_code": 400,
+        "orphaned_ids": ["toolu_orphan"],
+        "orphaned_id_count": 1,
+        "final_status_code": 500,
+        "final_error_type": "api_error",
+    }
+    for forbidden in ("original_request", "modified_request", "error_response", "final_response"):
+        assert forbidden not in logged_cleanups[0]
+
